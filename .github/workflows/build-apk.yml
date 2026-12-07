@@ -9,6 +9,10 @@ on:
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 
+concurrency:
+  group: rakeezah-android-release
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -40,12 +44,32 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Prepare offline web assets
+      - name: Prepare offline web assets and Arabic fonts
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p app/src/main/assets
-          npm install --no-save --no-package-lock tailwindcss@3.4.17
+          npm install --no-save --no-package-lock tailwindcss@3.4.17 @fontsource/cairo@5.2.6 @fontsource/ibm-plex-sans-arabic@5.2.6
+
+          copy_font() {
+            local package_dir="$1"
+            local pattern="$2"
+            local target="$3"
+            local source
+            source="$(find "$package_dir/files" -maxdepth 1 -type f -iname "$pattern" | head -n 1)"
+            if [ -z "$source" ]; then
+              echo "Missing required font: $package_dir / $pattern" >&2
+              find "$package_dir/files" -maxdepth 1 -type f | head -n 30
+              exit 1
+            fi
+            cp "$source" "app/src/main/assets/$target"
+          }
+
+          copy_font node_modules/@fontsource/cairo '*arabic*400-normal.woff2' cairo-arabic-400.woff2
+          copy_font node_modules/@fontsource/cairo '*arabic*700-normal.woff2' cairo-arabic-700.woff2
+          copy_font node_modules/@fontsource/ibm-plex-sans-arabic '*arabic*400-normal.woff2' ibm-plex-arabic-400.woff2
+          copy_font node_modules/@fontsource/ibm-plex-sans-arabic '*arabic*700-normal.woff2' ibm-plex-arabic-700.woff2
+
           cat > tailwind.config.js <<'EOF'
           module.exports = {
             darkMode: 'class',
@@ -53,8 +77,9 @@ jobs:
             theme: { extend: {} },
             plugins: [],
             safelist: [
-              { pattern: /^(bg|text|border|ring|from|to|via)-(red|green|blue|amber|emerald|sky|slate|gray|stone|orange|yellow|purple|pink|indigo|teal|cyan|lime|rose|violet)-(50|100|200|300|400|500|600|700|800|900)$/ },
-              { pattern: /^(w|h|top|left|right|bottom|translate-x|translate-y|scale)-(0|1|2|3|4|5|6|8|10|12|16|20|24|32|40|48|64|full|auto)$/ }
+              { pattern: /^(bg|text|border|ring|from|to|via)-(red|green|blue|amber|emerald|sky|slate|gray|stone|orange|yellow|purple|pink|indigo|teal|cyan|lime|rose|violet)-(50|100|200|300|400|500|600|700|800|900)$/, variants: ['hover', 'focus', 'dark'] },
+              { pattern: /^(w|h|top|left|right|bottom|translate-x|translate-y|scale)-(0|1|2|3|4|5|6|8|10|12|16|20|24|32|40|48|64|full|auto)$/ },
+              { pattern: /^(opacity|z|gap|space-y|space-x|p|px|py|pt|pb|m|mx|my|mt|mb|ml|mr|rounded|shadow|grid-cols|col-span|row-span)-(0|1|2|3|4|5|6|8|10|12|16|20|24|32|full|none|sm|md|lg|xl|2xl)$/ }
             ]
           };
           EOF
@@ -65,6 +90,7 @@ jobs:
           EOF
           npx tailwindcss -c tailwind.config.js -i tailwind.input.css -o app/src/main/assets/tailwind.css --minify
           curl --fail --location --retry 3 https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js -o app/src/main/assets/lucide.min.js
+
           python3 - <<'PY'
           from pathlib import Path
           html = Path('index.html').read_text(encoding='utf-8')
@@ -72,14 +98,25 @@ jobs:
           html = html.replace('<script>tailwind.config = { darkMode: "class" };</script>', '')
           html = html.replace('<script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>', '<script src="lucide.min.js"></script>')
           font_import = "@import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap');"
-          html = html.replace(font_import, '')
+          local_fonts = """
+          @font-face { font-family: 'Cairo'; src: url('cairo-arabic-400.woff2') format('woff2'); font-style: normal; font-weight: 400 600; font-display: swap; }
+          @font-face { font-family: 'Cairo'; src: url('cairo-arabic-700.woff2') format('woff2'); font-style: normal; font-weight: 700 900; font-display: swap; }
+          @font-face { font-family: 'IBM Plex Sans Arabic'; src: url('ibm-plex-arabic-400.woff2') format('woff2'); font-style: normal; font-weight: 400 600; font-display: swap; }
+          @font-face { font-family: 'IBM Plex Sans Arabic'; src: url('ibm-plex-arabic-700.woff2') format('woff2'); font-style: normal; font-weight: 700 900; font-display: swap; }
+          """
+          if font_import not in html:
+              raise SystemExit('Expected Google Fonts import was not found')
+          html = html.replace(font_import, local_fonts)
+          if 'cdn.tailwindcss.com' in html or 'unpkg.com/lucide' in html or 'fonts.googleapis.com' in html:
+              raise SystemExit('A remote frontend dependency remains in the Android HTML')
           Path('app/src/main/assets/index.html').write_text(html, encoding='utf-8')
           PY
 
-      - name: Generate Android application
+      - name: Generate native Android application
         shell: bash
         run: |
-          mkdir -p app/src/main/java/com/rakeezah/app
+          mkdir -p app/src/main/java/com/rakeezah/app app/src/main/res/values app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+
           cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories {
@@ -98,43 +135,136 @@ jobs:
           rootProject.name = "Rakeezah"
           include(":app")
           EOF
+
           cat > build.gradle <<'EOF'
           plugins {
               id 'com.android.application' version '8.6.1' apply false
           }
           EOF
+
           cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
           android.useAndroidX=true
+          android.nonTransitiveRClass=true
           EOF
+
           cat > app/build.gradle <<'EOF'
           plugins {
               id 'com.android.application'
           }
+
           android {
               namespace 'com.rakeezah.app'
               compileSdk 35
+
               defaultConfig {
                   applicationId 'com.rakeezah.app'
                   minSdk 23
                   targetSdk 34
-                  versionCode 2
-                  versionName '1.0.1'
+                  versionCode 3
+                  versionName '1.1.0'
+              }
+
+              buildTypes {
+                  debug {
+                      debuggable false
+                      minifyEnabled false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
               }
           }
+
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'androidx.core:core-splashscreen:1.0.1'
+              implementation 'androidx.webkit:webkit:1.12.1'
+              implementation 'com.google.android.material:material:1.12.0'
+          }
           EOF
+
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style name="Theme.Rakeezah" parent="Theme.Material3.DayNight.NoActionBar">
+                  <item name="android:fontFamily">sans</item>
+                  <item name="android:colorAccent">#4A5D3A</item>
+                  <item name="android:navigationBarColor">#FAF7F2</item>
+                  <item name="android:statusBarColor">#FAF7F2</item>
+                  <item name="android:windowLightStatusBar">true</item>
+                  <item name="android:windowLightNavigationBar">true</item>
+                  <item name="android:windowActionModeOverlay">true</item>
+                  <item name="android:windowBackground">#FAF7F2</item>
+              </style>
+              <style name="Theme.Rakeezah.Splash" parent="Theme.SplashScreen">
+                  <item name="windowSplashScreenBackground">#FAF7F2</item>
+                  <item name="windowSplashScreenAnimatedIcon">@drawable/ic_rakeezah</item>
+                  <item name="postSplashScreenTheme">@style/Theme.Rakeezah</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_rakeezah.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#4A5D3A" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#FAF7F2" android:pathData="M25,78V30h9v20l20,-20h12L44,53l23,25H55L34,55v23z"/>
+              <path android:fillColor="#FAF7F2" android:pathData="M72,30h10v48h-10z"/>
+              <path android:fillColor="#D9C8A7" android:pathData="M76,18a5,5 0,1 0,0.1 0z"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#FAF7F2" android:pathData="M25,78V30h9v20l20,-20h12L44,53l23,25H55L34,55v23z"/>
+              <path android:fillColor="#FAF7F2" android:pathData="M72,30h10v48h-10z"/>
+              <path android:fillColor="#D9C8A7" android:pathData="M76,18a5,5 0,1 0,0.1 0z"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_launcher_background.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#4A5D3A" android:pathData="M0,0h108v108h-108z"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background"/>
+              <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+
+          cat > app/src/main/res/values/colors.xml <<'EOF'
+          <resources>
+              <color name="rakeezah_olive">#4A5D3A</color>
+              <color name="rakeezah_paper">#FAF7F2</color>
+          </resources>
+          EOF
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <application
                   android:allowBackup="true"
                   android:label="رَكِيزَة"
+                  android:icon="@drawable/ic_rakeezah"
+                  android:roundIcon="@drawable/ic_rakeezah"
                   android:supportsRtl="true"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:hardwareAccelerated="true"
+                  android:theme="@style/Theme.Rakeezah.Splash"
                   android:usesCleartextTraffic="false">
                   <activity
                       android:name=".MainActivity"
                       android:configChanges="orientation|screenSize|keyboardHidden"
-                      android:exported="true">
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -143,53 +273,102 @@ jobs:
               </application>
           </manifest>
           EOF
+
           cat > app/src/main/java/com/rakeezah/app/MainActivity.java <<'EOF'
           package com.rakeezah.app;
 
-          import android.app.Activity;
           import android.content.Intent;
           import android.graphics.Color;
           import android.net.Uri;
           import android.os.Bundle;
+          import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.ValueCallback;
           import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.widget.Toast;
+          import android.webkit.WebResourceResponse;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.splashscreen.SplashScreen;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import androidx.webkit.WebViewAssetLoader;
+          import com.google.android.material.dialog.MaterialAlertDialogBuilder;
           import java.io.OutputStream;
           import java.nio.charset.StandardCharsets;
 
-          public class MainActivity extends Activity {
+          public class MainActivity extends AppCompatActivity {
               private static final int REQUEST_IMPORT = 4101;
               private static final int REQUEST_EXPORT = 4102;
+              private static final String APP_HOST = "appassets.androidplatform.net";
               private WebView webView;
               private ValueCallback<Uri[]> fileCallback;
               private String pendingBackup;
+              private WebViewAssetLoader assetLoader;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
+                  SplashScreen.installSplashScreen(this);
                   super.onCreate(savedInstanceState);
+
                   getWindow().setStatusBarColor(Color.rgb(250, 247, 242));
                   getWindow().setNavigationBarColor(Color.rgb(250, 247, 242));
-                  getWindow().getDecorView().setSystemUiVisibility(
-                      android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR |
-                      android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-                  );
+                  WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
+                  WindowInsetsControllerCompat bars =
+                      WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  bars.setAppearanceLightStatusBars(true);
+                  bars.setAppearanceLightNavigationBars(true);
+
+                  assetLoader = new WebViewAssetLoader.Builder()
+                      .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                      .build();
+
                   webView = new WebView(this);
                   webView.setBackgroundColor(Color.rgb(250, 247, 242));
                   WebSettings settings = webView.getSettings();
                   settings.setJavaScriptEnabled(true);
                   settings.setDomStorageEnabled(true);
                   settings.setDatabaseEnabled(true);
-                  settings.setAllowFileAccess(true);
+                  settings.setAllowFileAccess(false);
                   settings.setAllowContentAccess(true);
                   settings.setLoadsImagesAutomatically(true);
-                  settings.setMediaPlaybackRequiresUserGesture(false);
+                  settings.setSupportZoom(false);
+                  settings.setBuiltInZoomControls(false);
+                  settings.setDisplayZoomControls(false);
                   settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
                   webView.addJavascriptInterface(new RakeezahBridge(), "RakeezahBridge");
-                  webView.setWebViewClient(new WebViewClient());
+
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                          return assetLoader.shouldInterceptRequest(request.getUrl());
+                      }
+
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
+                          return assetLoader.shouldInterceptRequest(Uri.parse(url));
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri uri = request.getUrl();
+                          if ("https".equals(uri.getScheme()) && APP_HOST.equals(uri.getHost())) return false;
+                          openExternal(uri);
+                          return true;
+                      }
+
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                          Uri uri = Uri.parse(url);
+                          if ("https".equals(uri.getScheme()) && APP_HOST.equals(uri.getHost())) return false;
+                          openExternal(uri);
+                          return true;
+                      }
+                  });
+
                   webView.setWebChromeClient(new WebChromeClient() {
                       @Override
                       public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
@@ -209,15 +388,50 @@ jobs:
                           return true;
                       }
                   });
+
                   setContentView(webView);
                   if (savedInstanceState == null) {
-                      webView.loadUrl("file:///android_asset/index.html");
+                      webView.loadUrl("https://" + APP_HOST + "/assets/index.html");
                   } else {
                       webView.restoreState(savedInstanceState);
                   }
               }
 
+              private void openExternal(Uri uri) {
+                  String scheme = uri.getScheme();
+                  if (!"https".equals(scheme) && !"http".equals(scheme)) return;
+                  try {
+                      startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                  } catch (Exception e) {
+                      Toast.makeText(this, "تعذر فتح الرابط", Toast.LENGTH_SHORT).show();
+                  }
+              }
+
               private class RakeezahBridge {
+                  @JavascriptInterface
+                  public String loadState() {
+                      return getSharedPreferences("rakeezah_native", MODE_PRIVATE)
+                          .getString("board_state", null);
+                  }
+
+                  @JavascriptInterface
+                  public void saveState(String json) {
+                      if (json == null || json.length() > 2_000_000) return;
+                      getSharedPreferences("rakeezah_native", MODE_PRIVATE)
+                          .edit().putString("board_state", json).apply();
+                  }
+
+                  @JavascriptInterface
+                  public void setKeepScreenOn(boolean enabled) {
+                      runOnUiThread(() -> {
+                          if (enabled) {
+                              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                          } else {
+                              getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                          }
+                      });
+                  }
+
                   @JavascriptInterface
                   public void saveBackup(String json, String filename) {
                       runOnUiThread(() -> {
@@ -226,7 +440,12 @@ jobs:
                           intent.addCategory(Intent.CATEGORY_OPENABLE);
                           intent.setType("application/json");
                           intent.putExtra(Intent.EXTRA_TITLE, filename);
-                          startActivityForResult(intent, REQUEST_EXPORT);
+                          try {
+                              startActivityForResult(intent, REQUEST_EXPORT);
+                          } catch (Exception e) {
+                              pendingBackup = null;
+                              Toast.makeText(MainActivity.this, "تعذر فتح نافذة الحفظ", Toast.LENGTH_SHORT).show();
+                          }
                       });
                   }
               }
@@ -256,15 +475,42 @@ jobs:
               }
 
               @Override
-              protected void onSaveInstanceState(Bundle outState) {
-                  if (webView != null) webView.saveState(outState);
-                  super.onSaveInstanceState(outState);
+              public void onBackPressed() {
+                  if (webView == null) {
+                      super.onBackPressed();
+                      return;
+                  }
+                  webView.evaluateJavascript(
+                      "(function(){return !!(window.RakeezahHandleBack && window.RakeezahHandleBack());})()",
+                      value -> {
+                          if (!"true".equals(value)) {
+                              new MaterialAlertDialogBuilder(MainActivity.this)
+                                  .setTitle("الخروج من رَكِيزَة؟")
+                                  .setMessage("بياناتك محفوظة على هذا الجهاز.")
+                                  .setNegativeButton("البقاء", (dialog, which) -> dialog.dismiss())
+                                  .setPositiveButton("خروج", (dialog, which) -> finish())
+                                  .show();
+                          }
+                      }
+                  );
               }
 
               @Override
-              public void onBackPressed() {
-                  if (webView != null && webView.canGoBack()) webView.goBack();
-                  else super.onBackPressed();
+              protected void onResume() {
+                  super.onResume();
+                  if (webView != null) webView.onResume();
+              }
+
+              @Override
+              protected void onPause() {
+                  if (webView != null) webView.onPause();
+                  super.onPause();
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle outState) {
+                  if (webView != null) webView.saveState(outState);
+                  super.onSaveInstanceState(outState);
               }
 
               @Override
@@ -272,6 +518,7 @@ jobs:
                   if (fileCallback != null) fileCallback.onReceiveValue(null);
                   if (webView != null) {
                       webView.stopLoading();
+                      webView.removeJavascriptInterface("RakeezahBridge");
                       webView.destroy();
                       webView = null;
                   }
@@ -283,19 +530,31 @@ jobs:
       - name: Build Android APK
         run: gradle --no-daemon assembleDebug
 
-      - name: Verify APK output
+      - name: Verify APK and enforce minimum package size
         shell: bash
         run: |
-          test -s app/build/outputs/apk/debug/app-debug.apk
-          file app/build/outputs/apk/debug/app-debug.apk
-          sha256sum app/build/outputs/apk/debug/app-debug.apk
-          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/Rakeezah-v1.0.1.apk
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          unzip -t "$APK" >/dev/null
+          APK_SIZE="$(stat -c%s "$APK")"
+          echo "APK size: $APK_SIZE bytes"
+          if [ "$APK_SIZE" -lt 2000000 ]; then
+            echo "APK is smaller than the requested 2 MB minimum." >&2
+            exit 1
+          fi
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+          if [ -n "$AAPT" ]; then
+            "$AAPT" dump badging "$APK" | head -n 4
+          fi
+          sha256sum "$APK"
+          cp "$APK" app/build/outputs/apk/debug/Rakeezah-v1.1.0.apk
 
       - name: Upload installable APK
         uses: actions/upload-artifact@v4
         with:
-          name: rakeezah-android-v1.0.1
-          path: app/build/outputs/apk/debug/Rakeezah-v1.0.1.apk
+          name: rakeezah-android-v1.1.0
+          path: app/build/outputs/apk/debug/Rakeezah-v1.1.0.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -303,11 +562,11 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          name: Rakeezah v1.0.1
-          tag_name: v1.0.1
+          name: Rakeezah v1.1.0
+          tag_name: v1.1.0
           target_commitish: ${{ github.sha }}
           overwrite_files: true
           prerelease: false
           make_latest: true
           generate_release_notes: true
-          files: app/build/outputs/apk/debug/Rakeezah-v1.0.1.apk
+          files: app/build/outputs/apk/debug/Rakeezah-v1.1.0.apk
