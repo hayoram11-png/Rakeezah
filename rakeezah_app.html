@@ -1979,7 +1979,15 @@
     // =========================================================================
     function loadState() {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        let nativeRaw = null;
+        try {
+          if (window.RakeezahBridge && typeof window.RakeezahBridge.loadState === 'function') {
+            nativeRaw = window.RakeezahBridge.loadState();
+          }
+        } catch (nativeError) {
+          console.warn('Native storage read failed:', nativeError);
+        }
+        const raw = nativeRaw || localStorage.getItem(STORAGE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
           if (parsed && Array.isArray(parsed.pillars) && Array.isArray(parsed.items)) {
@@ -2036,13 +2044,29 @@
     }
 
     function saveState() {
+      const serialized = JSON.stringify(state);
+      let persisted = false;
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        const el = document.getElementById('save-indicator');
-        if (el) {
-          el.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> تم الحفظ';
+        localStorage.setItem(STORAGE_KEY, serialized);
+        persisted = true;
+      } catch (storageError) {
+        console.error('Local storage save failed:', storageError);
+      }
+      try {
+        if (window.RakeezahBridge && typeof window.RakeezahBridge.saveState === 'function') {
+          window.RakeezahBridge.saveState(serialized);
+          persisted = true;
         }
-      } catch (e) {}
+      } catch (nativeError) {
+        console.error('Native storage save failed:', nativeError);
+      }
+      const el = document.getElementById('save-indicator');
+      if (el) {
+        el.innerHTML = persisted
+          ? '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span> تم الحفظ'
+          : '<span class="w-1.5 h-1.5 rounded-full bg-red-500"></span> تعذّر الحفظ';
+      }
+      if (!persisted) console.error('Rakeezah could not persist the current state.');
     }
 
     function pushHistory() {
@@ -4407,7 +4431,8 @@ CREATE TABLE item_connections (
       mode: 'task', // 'task' | 'break'
       totalSecs: 25 * 60,
       remainingSecs: 25 * 60,
-      interval: null
+      interval: null,
+      deadlineAt: null
     };
 
     function playGentleChime() {
@@ -4431,6 +4456,12 @@ CREATE TABLE item_connections (
         clearInterval(focusState.interval);
         focusState.interval = null;
       }
+      focusState.deadlineAt = null;
+      try {
+        if (window.RakeezahBridge && typeof window.RakeezahBridge.setKeepScreenOn === 'function') {
+          window.RakeezahBridge.setKeepScreenOn(false);
+        }
+      } catch (_) {}
       const icon = document.getElementById('focus-toggle-icon');
       const txt = document.getElementById('focus-toggle-text');
       const btn = document.getElementById('btn-focus-toggle');
@@ -4706,9 +4737,15 @@ CREATE TABLE item_connections (
       if (notifyBanner) notifyBanner.classList.add('hidden');
 
       function startFocusIntervalLoop() {
+        focusState.deadlineAt = Date.now() + focusState.remainingSecs * 1000;
+        try {
+          if (window.RakeezahBridge && typeof window.RakeezahBridge.setKeepScreenOn === 'function') {
+            window.RakeezahBridge.setKeepScreenOn(true);
+          }
+        } catch (_) {}
         focusState.interval = setInterval(() => {
-          if (focusState.remainingSecs <= 1) {
-            focusState.remainingSecs = 0;
+          focusState.remainingSecs = Math.max(0, Math.ceil((focusState.deadlineAt - Date.now()) / 1000));
+          if (focusState.remainingSecs <= 0) {
             stopFocusTimer();
             playGentleChime();
 
@@ -4753,13 +4790,19 @@ CREATE TABLE item_connections (
             showToast(focusState.mode === 'break' ? 'انتهت الاستراحة!' : 'أحسنت! انتهى وقت المهمة');
             return;
           }
-          focusState.remainingSecs -= 1;
           renderFocusPage();
-        }, 1000);
+        }, 500);
       }
       startFocusIntervalLoop();
       renderFocusPage();
     });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && focusState && focusState.interval && focusState.deadlineAt) {
+        focusState.remainingSecs = Math.max(0, Math.ceil((focusState.deadlineAt - Date.now()) / 1000));
+        renderFocusPage();
+      }
+    });
+
     document.getElementById('btn-focus-complete-task').addEventListener('click', () => {
       const task = state.items.find(i => i.id === focusState.taskId);
       if (!task) return;
@@ -7338,5 +7381,15 @@ CREATE TABLE item_connections (
 
     };
   </script>
+
+<script>
+  window.RakeezahHandleBack = function () {
+    const modals = Array.from(document.querySelectorAll('[id$="-modal"]')).reverse();
+    const active = modals.find(function (node) { return !node.classList.contains('hidden'); });
+    if (!active) return false;
+    active.classList.add('hidden');
+    return true;
+  };
+</script>
 </body>
 </html>
