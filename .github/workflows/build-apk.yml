@@ -3,7 +3,6 @@ name: Build Rakeezah Android APK
 on:
   push:
     branches: [main]
-    tags: ['v*']
     paths:
       - 'index.html'
       - 'rakeezah_app.html'
@@ -290,21 +289,24 @@ jobs:
           test -s app/build/outputs/apk/debug/app-debug.apk
           file app/build/outputs/apk/debug/app-debug.apk
           sha256sum app/build/outputs/apk/debug/app-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/Rakeezah-v1.0.1.apk
 
       - name: Upload installable APK
         uses: actions/upload-artifact@v4
         with:
           name: rakeezah-android-v1.0.1
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/Rakeezah-v1.0.1.apk
           if-no-files-found: error
           retention-days: 30
 
       - name: Publish stable GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          name: Rakeezah ${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
+          name: Rakeezah v1.0.1
+          tag_name: v1.0.1
+          target_commitish: ${{ github.sha }}
+          overwrite_files: true
           prerelease: false
           make_latest: true
           generate_release_notes: true
