@@ -6,6 +6,7 @@ on:
     paths:
       - 'index.html'
       - 'rakeezah_app.html'
+      - 'rakeezah_project.zip'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 
@@ -43,6 +44,58 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+
+      - name: Load the latest project from the source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s rakeezah_project.zip
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          from shutil import copy2
+          import tempfile
+
+          archive = Path("rakeezah_project.zip")
+          with ZipFile(archive) as z:
+              files = [n for n in z.namelist() if not n.endswith("/")]
+              candidates = [n for n in files if Path(n).name.lower() in ("index.html", "rakeezah_app.html")]
+              if not candidates:
+                  raise SystemExit("The source archive contains no index.html or rakeezah_app.html")
+              candidates.sort(key=lambda n: (Path(n).name.lower() != "index.html", len(Path(n).parts), len(n)))
+              chosen = candidates[0]
+              root = Path(tempfile.mkdtemp(prefix="rakeezah-source-"))
+              for info in z.infolist():
+                  name = info.filename
+                  p = Path(name)
+                  if p.is_absolute() or ".." in p.parts:
+                      raise SystemExit(f"Unsafe archive path: {name}")
+                  if info.is_dir():
+                      continue
+                  target = root.joinpath(*p.parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(z.read(info))
+              source_dir = root.joinpath(*Path(chosen).parent.parts) if Path(chosen).parent != Path(".") else root
+              source_html = source_dir / Path(chosen).name
+              if not source_html.is_file():
+                  raise SystemExit("Could not locate the selected HTML entry point after extraction")
+              for item in source_dir.iterdir():
+                  if item.name in {".git", ".github", "app", "node_modules"}:
+                      continue
+                  destination = Path(item.name)
+                  if item.is_dir():
+                      import shutil
+                      shutil.copytree(item, destination, dirs_exist_ok=True)
+                  else:
+                      copy2(item, destination)
+              selected_name = "index.html"
+              if source_html.name.lower() == "rakeezah_app.html":
+                  copy2(source_html, selected_name)
+              elif source_html.resolve() != Path(selected_name).resolve():
+                  copy2(source_html, selected_name)
+              print(f"Using project entry point from archive: {chosen}")
+              print(f"Archive files: {len(files)}")
+          PY
 
       - name: Prepare offline web assets and Arabic fonts
         shell: bash
@@ -161,8 +214,8 @@ jobs:
                   applicationId 'com.rakeezah.app'
                   minSdk 23
                   targetSdk 34
-                  versionCode 3
-                  versionName '1.1.0'
+                  versionCode 4
+                  versionName '1.2.0'
               }
 
               buildTypes {
@@ -548,12 +601,12 @@ jobs:
             "$AAPT" dump badging "$APK" | head -n 4
           fi
           sha256sum "$APK"
-          cp "$APK" app/build/outputs/apk/debug/Rakeezah-v1.1.0.apk
+          cp "$APK" app/build/outputs/apk/debug/Rakeezah-v1.2.0.apk
 
       - name: Upload installable APK
         uses: actions/upload-artifact@v4
         with:
-          name: rakeezah-android-v1.1.0
+          name: rakeezah-android-v1.2.0
           path: app/build/outputs/apk/debug/Rakeezah-v1.1.0.apk
           if-no-files-found: error
           retention-days: 30
@@ -562,8 +615,8 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          name: Rakeezah v1.1.0
-          tag_name: v1.1.0
+          name: Rakeezah v1.2.0
+          tag_name: v1.2.0
           target_commitish: ${{ github.sha }}
           overwrite_files: true
           prerelease: false
